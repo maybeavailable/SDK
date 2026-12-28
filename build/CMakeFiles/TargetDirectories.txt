@@ -1,0 +1,7 @@
+/home/huangquan/code/SDK/build/CMakeFiles/sdk.dir
+/home/huangquan/code/SDK/build/CMakeFiles/edit_cache.dir
+/home/huangquan/code/SDK/build/CMakeFiles/rebuild_cache.dir
+/home/huangquan/code/SDK/build/CMakeFiles/list_install_components.dir
+/home/huangquan/code/SDK/build/CMakeFiles/install.dir
+/home/huangquan/code/SDK/build/CMakeFiles/install/local.dir
+/home/huangquan/code/SDK/build/CMakeFiles/install/strip.dir
