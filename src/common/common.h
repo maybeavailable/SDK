@@ -2,6 +2,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include "units_detail.h"
 
 enum class VideoEncodeType {
     H264,
@@ -10,13 +11,11 @@ enum class VideoEncodeType {
 };
 
 enum class AudioEncodeType {
-    AAC,
     OPUS,
-    G711
+    AAC
 };
 
 enum class TransportType {
     RTCP2P,
     MOQ
 };
-
