@@ -5,33 +5,10 @@
 #include <boost/asio/buffer.hpp>
 
 // 异步操作保留缓冲区和来源地址，避免未完成的收包在队列停止后仍占用端口。
-struct UdpSocket::State : std::enable_shared_from_this<State> {
+struct UdpSocket::State {
     State(TaskQueue& network, const std::shared_ptr<Socket>& socket,
           std::shared_ptr<PendingTaskSafetyFlag> flag)
         : network_checker(network), socket(socket), flag(std::move(flag)) {}
-
-    void receive(ReceiveCallback callback)
-    {
-        RTC_DCHECK_RUN_ON(&network_checker);
-        auto active = socket.lock();
-        if (!active || !flag->alive()) {
-            return;
-        }
-        active->async_receive_from(boost::asio::buffer(buffer), remote,
-            SafeTask(flag, [self = shared_from_this(), callback = std::move(callback)]
-            (ErrorCode ec, std::size_t size) mutable {
-                RTC_DCHECK_RUN_ON(&self->network_checker);
-                if (ec) {
-                    callback(ec, {});
-                } else {
-                    // 数据包独立持有有效字节，可直接转交其他队列。
-                    Packet packet{self->remote, TaskQueue::now(),
-                                  Buffer(self->buffer.begin(), self->buffer.begin() + size)};
-                    callback({}, std::move(packet));
-                }
-                self->receive(std::move(callback));
-            }));
-    }
 
     SequenceChecker network_checker;
     std::weak_ptr<Socket> socket;
@@ -80,10 +57,33 @@ bool UdpSocket::bind(const Endpoint& local, BindCallback on_bind, ReceiveCallbac
             on_bind(ec, bound);
         }
         if (!ec && on_receive) {
-            state->receive(std::move(on_receive));
+            receive(std::move(state), std::move(on_receive));
         }
     };
     return network_.post_task(SafeTask(state_->flag, std::move(bind_task)));
+}
+
+void UdpSocket::receive(std::shared_ptr<State> state, ReceiveCallback callback)
+{
+    RTC_DCHECK_RUN_ON(&state->network_checker);
+    auto socket = state->socket.lock();
+    if (!socket || !state->flag->alive()) {
+        return;
+    }
+    socket->async_receive_from(boost::asio::buffer(state->buffer), state->remote,
+        SafeTask(state->flag, [state, callback = std::move(callback)]
+        (ErrorCode ec, std::size_t size) mutable {
+            RTC_DCHECK_RUN_ON(&state->network_checker);
+            if (ec) {
+                callback(ec, {});
+            } else {
+                // 数据包独立持有有效字节，可直接转交其他队列。
+                Packet packet{state->remote, TaskQueue::now(),
+                              Buffer(state->buffer.begin(), state->buffer.begin() + size)};
+                callback({}, std::move(packet));
+            }
+            receive(std::move(state), std::move(callback));
+        }));
 }
 
 bool UdpSocket::send_to(const Endpoint& remote, Buffer data, SendCallback on_send)

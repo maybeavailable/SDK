@@ -42,6 +42,9 @@ public:
 private:
     using Socket = boost::asio::ip::udp::socket;
     struct State;
+
+    static void receive(std::shared_ptr<State> state, ReceiveCallback callback);
+
     TaskQueue& network_;
     std::shared_ptr<Socket> socket_;
     std::shared_ptr<State> state_;
