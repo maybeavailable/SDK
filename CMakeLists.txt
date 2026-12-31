@@ -119,5 +119,21 @@ if(BUILD_TESTING AND TARGET sdk)
     add_executable(udpsocket_test tests/udpsocket_test.cpp)
     target_link_libraries(udpsocket_test PRIVATE sdk)
     add_test(NAME udpsocket COMMAND udpsocket_test)
-    set_tests_properties(taskqueue udpsocket PROPERTIES TIMEOUT 10)
+
+    add_executable(candidate_test tests/candidate_test.cpp)
+    target_link_libraries(candidate_test PRIVATE sdk)
+    add_test(NAME candidate COMMAND candidate_test)
+
+    add_executable(stunpacket_test tests/stunpacket_test.cpp)
+    target_link_libraries(stunpacket_test PRIVATE sdk)
+    add_test(NAME stunpacket COMMAND stunpacket_test)
+
+    add_executable(stun_test tests/stun_test.cpp)
+    target_link_libraries(stun_test PRIVATE sdk)
+    add_test(NAME stun COMMAND stun_test)
+
+    add_executable(turn_test tests/turn_test.cpp)
+    target_link_libraries(turn_test PRIVATE sdk)
+    add_test(NAME turn COMMAND turn_test)
+    set_tests_properties(taskqueue udpsocket candidate stunpacket stun turn PROPERTIES TIMEOUT 10)
 endif()

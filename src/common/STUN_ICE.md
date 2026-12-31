@@ -1,6 +1,6 @@
 # 从 STUN 到媒体传输的完整建连流程
 
-本文以 UDP 和双端完整 ICE（Full ICE）为例。SDK 已提供 [UdpSocket](../udpsocket/udpsocket.h)、[STUN 类型](stun_types.h) 和 [ICE 类型](ice_types.h)。下文描述待实现的协议处理与收集流程，示例地址仅用于说明。
+本文以 UDP 和双端完整 ICE（Full ICE）为例。SDK 已提供 [UdpSocket](../udpsocket/udpsocket.h)、[STUN Binding 客户端](../stun/stun.h)、[TURN Allocate 客户端](../turn/turn.h) 和 [ICE 类型](ice_types.h)。下文描述协议处理与收集流程，示例地址仅用于说明。
 
 ## 建连全流程
 
@@ -71,12 +71,13 @@ flowchart TD
 | 4 | 4 | 固定值 `0x2112A442`，线上的字节是 `21 12 A4 42` |
 | 8 | 12 | 每个新事务随机生成不可预测的 ID。同一事务的重传沿用原 ID，响应回显请求 ID |
 
-[StunMessageType](stun_types.h) 中的值按主机字节序表示。写入数据包时转换成大端，不能直接复制 C++ 结构体的内存。
+[StunMessageType](../stun/stunpacket/stunpacket.h) 中的值按主机字节序表示。写入数据包时转换成大端，不能直接复制 C++ 结构体的内存。
 
 | 方法 | 请求 | 指示 | 成功响应 | 错误响应 |
 | --- | --- | --- | --- | --- |
 | Binding，查询映射或检查连通性 | `0x0001` | `0x0011` | `0x0101` | `0x0111` |
 | Allocate，向 TURN 申请中继地址 | `0x0003` | — | `0x0103` | `0x0113` |
+| Refresh，续期或释放中继分配 | `0x0004` | — | `0x0104` | `0x0114` |
 
 Binding Indication 是单向消息，接收方不返回响应。要获取映射地址，发送 Binding Request。
 
@@ -138,6 +139,8 @@ IPv4 的 Value 长度为 8。IPv6 的 Value 长度为 20，端口算法相同，
 
 ## 2. STUN Binding 事务流程
 
+逐次发送时间表、ICE 保活和 SDK 计时器处理见 [STUN Binding 的 UDP 发送间隔、回包与超时](STUN.md)。
+
 ```mermaid
 sequenceDiagram
     participant A as 本机 UDP 套接字
@@ -159,7 +162,8 @@ sequenceDiagram
 | --- | --- | --- |
 | `Pending` | 等待有效响应，重传预算尚未耗尽 | 重发原报文，保持 ID 和套接字不变 |
 | `Succeeded` | 有效成功响应 | 收集阶段生成或复用 `srflx`，检查阶段更新候选对 |
-| `ErrorResponse` | 有效错误响应 | 保留 [StunErrorCode](stun_types.h)，按方法和错误决定后续动作 |
+| `ErrorResponse` | 有效错误响应 | 保留 [StunErrorCode](../stun/stuntransaction.h)，按方法和错误决定后续动作 |
+| `InvalidResponse` | 匹配的响应缺少有效映射地址或错误码，或含有不支持的必选属性 | 结束该事务，不生成候选 |
 | `TransportError` | 本地投递或网络收发失败 | 记录本地错误，结束受影响的事务 |
 | `TimedOut` | 最后一次发送后仍未在规定时间内收到有效响应 | 结束本次事务，其他接口或服务器可以继续 |
 | `Cancelled` | 主动关闭、取消收集或 ICE 重启 | 清理事务与计时器，忽略旧轮次回调 |
@@ -207,6 +211,12 @@ a=candidate:3 1 UDP 16777215 198.51.100.20 61000 typ relay raddr 203.0.113.9 rpo
 | `Relay` | `relay` | TURN Allocate 返回的中继地址 | 中继地址自身 | 同一次 Allocate 返回的映射地址 |
 
 本地实现还需要保留候选与实际套接字或 TURN 分配的关联。这些对象不写入 SDP。使用 `srflx` 时，应复用生成该映射的本地套接字。使用 `relay` 时，通过对应的 TURN 分配发送，不能在本机绑定中继服务器的 IP。
+
+#### Foundation 如何分组
+
+[CandidateGatherer](../candidate/candidate.cpp) 用候选类型、基址 IP、UDP 协议和适用的服务器 IP 计算分组值。服务器使用域名解析后的 IP。候选端口、服务器端口和组件编号都不参与计算。两个 `srflx` 即使映射端口不同，只要基址 IP、协议和服务器 IP 相同，就共享 Foundation。两条候选仍可各自发布。去重时需要同时比较完整的传输地址和基址。
+
+ICE 组合本地与远端的 Foundation 得到候选对分组。初始化检查列表时，通常先让每组中的一个候选对进入等待检查状态，其余候选对暂时冻结。优先级另外计算。详见 [RFC 8445 第 5.1.1.3 节](https://www.rfc-editor.org/rfc/rfc8445.html#section-5.1.1.3) 和 [第 6.1.2.6 节](https://www.rfc-editor.org/rfc/rfc8445.html#section-6.1.2.6)。
 
 ### 3.2 候选优先级
 
@@ -317,7 +327,57 @@ sequenceDiagram
 - `XOR-MAPPED-ADDRESS` 是 TURN 看到的 A 的地址，可用于生成 `srflx`，也是这条 `relay` 的关联地址。即使配置了独立 STUN 服务器，也应读取本次 Allocate 的结果。
 - `LIFETIME` 指示分配有效期。首次 `401` 可用于获取认证参数。遇到 `438 Stale Nonce` 时更新 NONCE，再发起新事务。认证反复失败时应终止该尝试，保留错误码并尝试其他可用服务器。
 
-报文字段与认证流程见 [RFC 8656 第 7 节](https://www.rfc-editor.org/rfc/rfc8656.html#section-7)。
+报文字段与认证流程见 [RFC 8656 第 7 节](https://www.rfc-editor.org/rfc/rfc8656.html#section-7) 和 [RFC 8489 第 9.2 节](https://www.rfc-editor.org/rfc/rfc8489.html#section-9.2)。
+
+#### 在 SDK 中收集三类 UDP 候选
+
+让 [IceAgent](../ice/iceagent.h) 随会话存活。它持有一个 UDP 端口和一个共享事务表，负责把响应分发给 STUN 和 TURN。将 STUN、TURN 服务器分别填入 `stun_servers` 和 `turn_servers`，两项都可留空。端口绑定成功后，在网络队列上启动收集。
+
+```cpp
+IceAgent agent{context.network()};
+GatherConfig config;
+config.stun_servers.push_back({stun_host, 3478});
+config.turn_servers.push_back({turn_host, 3478, username, password});
+agent.bind(local, [&agent, config = std::move(config)](UdpPort::ErrorCode ec, UdpPort::Endpoint) mutable {
+    if (ec) {
+        return;
+    }
+    agent.gather_candidates(std::move(config), [](const Candidate& candidate) {
+        // 根据 candidate.type() 区分本地地址、映射地址和中继地址。
+        // candidate.ip() 和 candidate.port() 给出本条候选的传输地址。
+    }, [] {
+        // 本轮收集器已销毁，此时可以再次收集。
+    }, [](const CandidateGatherer::Error& error) {
+        // error.url 标识服务器，error.stun_error 保留服务端返回的错误码。
+    });
+});
+```
+
+[收集器](../candidate/candidate.cpp) 异步解析每台服务器，使用与本地端口同地址族的首个结果。绑定通配地址时，收集器枚举同地址族的活动接口，并为每个服务器查询系统选择的出站 IP，以该 IP 和原 UDP 端口作为映射候选的基址。单个通配端口按系统路由发包。要分别测试每个接口，可为每个具体本地地址绑定独立的 `UdpPort`。
+
+映射地址与基址相同时保留 `host`。Binding 和 Allocate 得到相同映射且基址相同时只发布一个 `srflx`。单台服务器失败不影响其他任务。每轮只触发一次完成回调，如果整轮没有候选，完成前会通过可选错误回调报告 `NoCandidates`。
+
+#### 维护和释放 TURN 分配
+
+绑定成功后，可在网络队列上通过 `auto& turn = agent.turn()` 访问客户端。`server` 是解析后的 UDP 端点。`turn.allocation(server)` 返回当前可用的分配。再次收集时，同一端口、服务器端点和用户名会复用有效分配。更换账号前先释放旧分配。
+
+也可以直接调用 `turn.allocate(server, username, password, callback)`。对同一服务器，同一时间只能有一份分配和一笔在途操作。请求返回 `false` 表示未发起，不触发完成回调。
+
+| [Turn::Result](../turn/turn.h) 字段 | 含义 | 本例 |
+| --- | --- | --- |
+| `server` | 实际连接的 TURN 服务地址 | `198.51.100.20:3478` |
+| `relayed_address` | 对端可以发往的中继地址 | `198.51.100.20:61000` |
+| `mapped_address` | 服务端看到的客户端地址 | 来自本次 Allocate 响应 |
+| `lifetime_seconds` | 分配的有效期，单位为秒 | 采用服务器返回值 |
+| `expires_at` | 按网络队列时钟估算的到期时刻 | 收到成功响应的时间加有效期 |
+
+首次 `401` 和每笔操作认证后的 `438` 各允许重试一次。认证成功后，[TurnAllocation](../turn/turnallocation.h) 保留密钥和认证属性供后续请求使用。认证后的成功响应须通过完整性校验。只有成功且未释放的分配可用于中继。
+
+- 自动续期遵循 [RFC 8656 §8](https://www.rfc-editor.org/rfc/rfc8656.html#section-8) 的建议，通常提前 60 秒发送 Refresh。SDK 对不足 120 秒的分配选择在有效期过半时续期。服务端返回 600 秒时，约第 540 秒发出请求。续期成功后按新的 `LIFETIME` 重新计时。
+- 主动续期使用 `turn.refresh(server, callback)`。续期失败或到期时移除这一台服务器的分配。未传入操作回调时，通过 `turn.set_on_allocation_lost(callback)` 注册的回调通知上层。
+- 主动释放使用 `turn.release(server, callback)`，发送 `LIFETIME=0` 的 Refresh。释放时收到 `437` 也表示该分配已不存在。等待释放结果后再关闭端口。析构只清理本地事务和计时任务。
+
+目前已实现 UDP 分配、续期和释放。下一节描述的权限管理、中继数据收发和 ICE 检查仍待实现。
 
 ### 5.3 在中继路径上完成 ICE 检查和提名
 

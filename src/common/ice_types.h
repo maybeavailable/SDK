@@ -25,6 +25,8 @@ enum class IceGatheringErrorCode : std::uint16_t {
     TimedOut          = 5, // 单次事务重传后仍未收到有效响应
     InvalidResponse   = 6, // 响应缺少有效的映射地址或中继地址
     NoCandidates      = 7, // 本轮结束时未获得任何候选
+    ErrorResponse     = 8, // 收到服务器错误响应，保留原始 STUN 错误码
+    Cancelled         = 9, // 收集期间端口被关闭或事务被取消
 
     // WebRTC icecandidateerror，所有 host 候选均无法到达该服务器时，每轮每个 URL 上报一次。
     ServerUnreachable = 701

@@ -3,7 +3,6 @@
 #include <mutex>
 #include <thread>
 #include "ice_types.h"
-#include "stun_types.h"
 #include "units_detail.h"
 
 enum class VideoEncodeType {
