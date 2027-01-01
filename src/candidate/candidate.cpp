@@ -146,7 +146,8 @@ struct CandidateGatherer::State : std::enable_shared_from_this<CandidateGatherer
     template <typename Result>
     void on_result(const std::string& url, const Endpoint& base, const Result& result);
     void add_candidate(IceCandidateType type, const Endpoint& address,
-                       const Endpoint& related = {}, const Address& server = {});
+                       const Endpoint& related = {}, const Address& server = {},
+                       std::optional<Endpoint> turn_server = {});
     void report_error(IceGatheringErrorCode code, const std::string& url = {},
                       std::optional<StunErrorCode> stun_error = {});
     void finish_task();
@@ -159,13 +160,14 @@ struct CandidateGatherer::State : std::enable_shared_from_this<CandidateGatherer
     Stun& stun;
     Turn& turn;
 
-    CandidateCallback on_candidate;
+    GatheredCallback on_gathered;
     CompleteCallback on_complete;
     ErrorCallback on_error;
 
-    // 本收集器只使用 UDP 组件 1，按传输地址与基址去重。
+    // 按当前组件收集，按传输地址与基址去重。
     std::set<std::pair<Endpoint, Endpoint>> published;
     std::size_t pending = 0;
+    uint8_t component_id = 1;
     uint16_t next_local_preference = 65535;
 };
 
@@ -174,21 +176,49 @@ CandidateGatherer::CandidateGatherer(UdpPort& port, Stun& stun, Turn& turn)
     state_ = std::make_shared<State>(port, stun, turn, safety_.flag());
 }
 
+uint32_t CandidateGatherer::ComputePriority(IceCandidateType type, uint16_t local_preference, uint8_t component)
+{
+    return candidate_priority(type, local_preference, component);
+}
+
+std::string CandidateGatherer::ComputeFoundation(IceCandidateType type, const boost::asio::ip::address& base,
+                                                 const boost::asio::ip::address& server)
+{
+    return candidate_foundation(type, base, server);
+}
+
 bool CandidateGatherer::GatherCandidates(GatherConfig config,
                                          CandidateCallback on_candidate,
                                          CompleteCallback on_complete,
                                          ErrorCallback on_error)
 {
-    if (!safety_.flag()->alive() || !on_complete || started_.exchange(true)) {
+    GatheredCallback wrapped;
+    if (on_candidate) {
+        wrapped = [cb = std::move(on_candidate)](const GatheredCandidate& gathered) {
+            cb(gathered.candidate);
+        };
+    }
+    return GatherCandidatesWithMeta(std::move(config), std::move(wrapped),
+                                    std::move(on_complete), std::move(on_error));
+}
+
+bool CandidateGatherer::GatherCandidatesWithMeta(GatherConfig config,
+                                                 GatheredCallback on_gathered,
+                                                 CompleteCallback on_complete,
+                                                 ErrorCallback on_error)
+{
+    if (!safety_.flag()->alive() || !on_complete || config.component_id == 0 || started_.exchange(true)) {
         return false;
     }
     auto task = [state = state_, config = std::move(config),
-                 on_candidate = std::move(on_candidate), on_complete = std::move(on_complete),
+                 on_gathered = std::move(on_gathered), on_complete = std::move(on_complete),
                  on_error = std::move(on_error)]() mutable {
         RTC_DCHECK_RUN_ON(&state->network_checker);
-        state->on_candidate = std::move(on_candidate);
+        state->on_gathered = std::move(on_gathered);
         state->on_complete = std::move(on_complete);
         state->on_error = std::move(on_error);
+        state->component_id = config.component_id;
+        state->next_local_preference = config.local_preference_start;
         const auto local = state->port.local_address();
         if (local.port()) {
             state->gather_host_candidates(local);
@@ -299,7 +329,7 @@ void CandidateGatherer::State::on_result(const std::string& url, const Endpoint&
             add_candidate(IceCandidateType::ServerReflexive, mapped, base, server);
         }
         if constexpr (std::is_same_v<Result, Turn::Result>) {
-            add_candidate(IceCandidateType::Relay, result.relayed_address, mapped, server);
+            add_candidate(IceCandidateType::Relay, result.relayed_address, mapped, server, result.server);
         }
     } else {
         report_error(gathering_error(result.state), url, result.error_code);
@@ -308,7 +338,8 @@ void CandidateGatherer::State::on_result(const std::string& url, const Endpoint&
 }
 
 void CandidateGatherer::State::add_candidate(IceCandidateType type, const Endpoint& address,
-                                            const Endpoint& related, const Address& server)
+                                            const Endpoint& related, const Address& server,
+                                            std::optional<Endpoint> turn_server)
 {
     RTC_DCHECK_RUN_ON(&network_checker);
     // host 和 relay 的基址是自己，srflx 的基址是实际发起查询的本地地址。
@@ -318,10 +349,10 @@ void CandidateGatherer::State::add_candidate(IceCandidateType type, const Endpoi
     }
     Candidate candidate(address.address().to_string(), address.port(), "UDP", type,
                         candidate_foundation(type, base.address(), server),
-                        candidate_priority(type, next_local_preference--, 1), 1,
+                        candidate_priority(type, next_local_preference--, component_id), component_id,
                         related.port() ? related.address().to_string() : std::string{}, related.port());
-    if (on_candidate) {
-        on_candidate(candidate);
+    if (on_gathered) {
+        on_gathered(GatheredCandidate{std::move(candidate), address, base, std::move(turn_server)});
     }
 }
 

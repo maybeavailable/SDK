@@ -20,7 +20,8 @@ StunTransactionManager::StunTransactionManager(UdpPort& port)
 
 std::optional<StunTransactionManager::TransactionId> StunTransactionManager::request(
     const UdpPort::Endpoint& server, const StunPacket& request, StunTransaction::Callback on_complete,
-    StunTransaction::RetryPolicy policy, StunTransaction::ResponseValidator validate)
+    StunTransaction::RetryPolicy policy, StunTransaction::ResponseValidator validate,
+    StunTransaction::PacketSender sender)
 {
     RTC_DCHECK_RUN_ON(&network_checker_);
     if (!on_complete || port_.local_address().port() == 0 ||
@@ -32,7 +33,7 @@ std::optional<StunTransactionManager::TransactionId> StunTransactionManager::req
         return std::nullopt;
     }
     // STUN 的两个消息类别位均为零时才是请求，指示和响应不创建事务。
-    if ((static_cast<uint16_t>(request.GetType()) & 0x0110) != 0) {
+    if (!request.is_request()) {
         return std::nullopt;
     }
 
@@ -44,7 +45,8 @@ std::optional<StunTransactionManager::TransactionId> StunTransactionManager::req
         callback(std::move(result));
     };
     auto [it, inserted] = transactions_.try_emplace(
-        id, port_, server, request, policy, SafeTask(safety_.flag(), std::move(complete)), std::move(validate));
+        id, port_, server, request, policy, SafeTask(safety_.flag(), std::move(complete)),
+        std::move(validate), std::move(sender));
     if (!inserted) {
         return std::nullopt;
     }

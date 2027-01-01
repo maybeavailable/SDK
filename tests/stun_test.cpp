@@ -115,18 +115,16 @@ void test_concurrent_queries()
         BOOST_TEST(!transactions.handle_packet(wrong));
         BOOST_TEST(results.empty());
 
-        // 第二笔查询先返回，IPv6 地址为 2001:db8::1。
-        std::vector<uint8_t> value{0, 2, 0xe2, 0x42, 0x01, 0x13, 0xa9, 0xfa};
-        value.insert(value.end(), b.begin(), b.end());
-        value.back() ^= 1;
-        auto reply = response(server, b, StunMessageType::BindingSuccessResponse,
-                              {{AttributeType::XorMappedAddress, 0, value}});
+        // 第二笔查询先返回，映射地址为 IPv4 203.0.113.9:50000，携带指纹。
+        const auto mapped = StunPacket::encode_xor_address(
+            AttributeType::XorMappedAddress, Endpoint(boost::asio::ip::make_address("203.0.113.9"), 50000)).value();
+        StunPacket reply_packet;
+        reply_packet.type = StunMessageType::BindingSuccessResponse;
+        std::copy(b.begin(), b.end(), reply_packet.transaction_id);
+        reply_packet.attributes = {mapped};
+        BOOST_TEST(reply_packet.add_fingerprint());
+        Packet reply{server, TaskQueue::now(), reply_packet.serialize()};
         // 错误指纹不应终止事务，之后仍能接收同一事务的合法响应。
-        reply.data[3] += 8;
-        boost::crc_32_type crc;
-        crc.process_bytes(reply.data.data(), reply.data.size());
-        reply.data.insert(reply.data.end(), {0x80, 0x28, 0, 4, 0, 0, 0, 0});
-        boost::endian::store_big_u32(reply.data.data() + reply.data.size() - 4, crc.checksum() ^ 0x5354554e);
         reply.data.back() ^= 1;
         BOOST_TEST(!transactions.handle_packet(reply));
         reply.data.back() ^= 1;
@@ -134,7 +132,7 @@ void test_concurrent_queries()
         BOOST_TEST(transactions.handle_packet(error));
         BOOST_TEST_EQ(results.size(), 2u);
         BOOST_TEST(results.at(0).state == Status::Succeeded);
-        BOOST_TEST(results.at(0).mapped_address == Endpoint(boost::asio::ip::make_address("2001:db8::1"), 50000));
+        BOOST_TEST(results.at(0).mapped_address == Endpoint(boost::asio::ip::make_address("203.0.113.9"), 50000));
         BOOST_TEST(results.at(0).rtt.has_value());
         BOOST_TEST(results.at(1).state == Status::ErrorResponse);
         BOOST_TEST(results.at(1).error_code == StunErrorCode::Unauthenticated);
@@ -299,6 +297,256 @@ void test_port_close()
     BOOST_TEST_EQ(result.send_count, 1);
 }
 
+void test_short_term_ice_binding_and_errors()
+{
+    RtcContext context;
+    UdpPort client_port(context.network());
+    UdpPort peer_port(context.network());
+    StunTransactionManager client_tx(client_port);
+    StunTransactionManager peer_tx(peer_port);
+    Stun client(client_tx, {TimeDelta::Millis(20), 2, 1});
+    Stun peer(peer_tx, {TimeDelta::Millis(20), 2, 1});
+    peer.set_local_credentials("peerUfrag", "peerSecretPassword1234");
+
+    bool reject_role = false;
+    Stun::IncomingBindingRequest received_req;
+    int req_count = 0;
+    peer.set_on_binding_request([&](const Stun::IncomingBindingRequest& req) {
+        ++req_count;
+        received_req = req;
+        if (reject_role) {
+            return Stun::BindingResponseDecision{false, StunErrorCode::RoleConflict, "role conflict"};
+        }
+        return Stun::BindingResponseDecision{true};
+    });
+
+    int indication_count = 0;
+    std::promise<Endpoint> indication_from;
+    peer.set_on_binding_indication([&](const Endpoint& remote, Timestamp) {
+        ++indication_count;
+        indication_from.set_value(remote);
+    });
+
+    const auto client_addr = bind_loopback(client_port, [&](ErrorCode ec, Packet packet) {
+        BOOST_TEST(!ec);
+        BOOST_TEST(client_tx.handle_packet(packet));
+    });
+    const auto peer_addr = bind_loopback(peer_port, [&](ErrorCode ec, Packet packet) {
+        BOOST_TEST(!ec);
+        BOOST_TEST(peer.handle_packet(packet));
+    });
+
+    // 1. 合法短期凭据 ICE Binding 请求与提名成功
+    {
+        std::promise<Stun::Result> done;
+        context.network().post_task([&] {
+            Stun::BindingRequestOptions opts;
+            opts.username = "peerUfrag:localUfrag";
+            opts.password = "peerSecretPassword1234";
+            opts.priority = 1862270975u;
+            opts.role = Stun::IceRole::Controlling;
+            opts.tie_breaker = 0x1122334455667788ULL;
+            opts.use_candidate = true;
+            opts.use_fingerprint = true;
+            BOOST_TEST(client.request_binding(peer_addr, opts, [&](Stun::Result res) {
+                done.set_value(std::move(res));
+            }).has_value());
+        });
+        const auto res = done.get_future().get();
+        BOOST_TEST(res.state == Status::Succeeded);
+        BOOST_TEST(res.mapped_address == client_addr);
+        BOOST_TEST_EQ(req_count, 1);
+        BOOST_TEST(received_req.authenticated);
+        BOOST_TEST(received_req.remote == client_addr);
+        BOOST_TEST_EQ(received_req.remote_ufrag, "localUfrag");
+        BOOST_TEST(received_req.priority && *received_req.priority == 1862270975u);
+        BOOST_TEST(received_req.role && *received_req.role == Stun::IceRole::Controlling);
+        BOOST_TEST_EQ(received_req.tie_breaker, 0x1122334455667788ULL);
+        BOOST_TEST(received_req.use_candidate);
+    }
+
+    // 2. 上层返回 487 Role Conflict（带完整性保护）
+    {
+        reject_role = true;
+        std::promise<Stun::Result> done;
+        context.network().post_task([&] {
+            Stun::BindingRequestOptions opts;
+            opts.username = "peerUfrag:localUfrag";
+            opts.password = "peerSecretPassword1234";
+            opts.use_fingerprint = true;
+            BOOST_TEST(client.request_binding(peer_addr, opts, [&](Stun::Result res) {
+                done.set_value(std::move(res));
+            }).has_value());
+        });
+        const auto res = done.get_future().get();
+        BOOST_TEST(res.state == Status::ErrorResponse);
+        BOOST_TEST(res.error_code == StunErrorCode::RoleConflict);
+        BOOST_TEST_EQ(res.error_reason, "role conflict");
+        reject_role = false;
+    }
+
+    // 3. 错误密码触发 401 Unauthenticated
+    {
+        std::promise<Stun::Result> done;
+        context.network().post_task([&] {
+            Stun::BindingRequestOptions opts;
+            opts.username = "peerUfrag:localUfrag";
+            opts.password = "wrong-password";
+            opts.use_fingerprint = true;
+            BOOST_TEST(client.request_binding(peer_addr, opts, [&](Stun::Result res) {
+                done.set_value(std::move(res));
+            }).has_value());
+        });
+        const auto res = done.get_future().get();
+        BOOST_TEST(res.state == Status::ErrorResponse);
+        BOOST_TEST(res.error_code == StunErrorCode::Unauthenticated);
+    }
+
+    // 4. 匿名请求发往启用短期凭据的对端触发 400 Bad Request
+    {
+        std::promise<Stun::Result> done;
+        context.network().post_task([&] {
+            BOOST_TEST(client.request_binding(peer_addr, [&](Stun::Result res) {
+                done.set_value(std::move(res));
+            }).has_value());
+        });
+        const auto res = done.get_future().get();
+        BOOST_TEST(res.state == Status::ErrorResponse);
+        BOOST_TEST(res.error_code == StunErrorCode::BadRequest);
+    }
+
+    // 5. 未知必选属性触发带 UNKNOWN-ATTRIBUTES 的 420 Unknown Attribute
+    {
+        std::promise<StunTransaction::Result> done;
+        context.network().post_task([&] {
+            const std::vector<uint8_t> key = {'p','e','e','r','S','e','c','r','e','t','P','a','s','s','w','o','r','d','1','2','3','4'};
+            StunPacket bad_req(StunMessageType::BindingRequest, {
+                StunPacket::encode_string(AttributeType::Username, "peerUfrag:localUfrag"),
+                {static_cast<AttributeType>(0x0033), 0, {1, 2, 3, 4}}
+            });
+            BOOST_TEST(bad_req.add_integrity(key));
+            BOOST_TEST(bad_req.add_fingerprint());
+            BOOST_TEST(client_tx.request(peer_addr, bad_req, [&](StunTransaction::Result res) {
+                done.set_value(std::move(res));
+            }).has_value());
+        });
+        const auto res = done.get_future().get();
+        BOOST_TEST(res.state == Status::ErrorResponse);
+        BOOST_TEST(res.error_code == StunErrorCode::UnknownAttribute);
+        const auto* unknown_attr = res.response.find_attribute(AttributeType::UnknownAttributes);
+        BOOST_TEST(unknown_attr != nullptr);
+        if (unknown_attr) {
+            const auto list = StunPacket::decode_unknown_attributes(*unknown_attr);
+            BOOST_TEST(list && list->size() == 1u && list->at(0) == static_cast<AttributeType>(0x0033));
+        }
+    }
+
+    // 6. Binding Indication 单向保活
+    context.network().post_task([&] {
+        BOOST_TEST(client.send_binding_indication(peer_addr, true));
+    });
+    BOOST_TEST(indication_from.get_future().get() == client_addr);
+    BOOST_TEST_EQ(indication_count, 1);
+}
+
+void test_custom_sender_relayed_binding()
+{
+    // 模拟经 TURN 中继收发内层 STUN Binding 检查，不直接经 UdpPort 发送到对端。
+    RtcContext context;
+    UdpPort port(context.network());
+    bind_loopback(port);
+    StunTransactionManager client_tx(port);
+    StunTransactionManager peer_tx(port);
+    Stun client(client_tx, {TimeDelta::Millis(20), 2, 1});
+    Stun peer(peer_tx, {TimeDelta::Millis(20), 2, 1});
+    peer.set_local_credentials("remoteU", "remotePassword1234567890");
+
+    const Endpoint fake_relayed_a(boost::asio::ip::make_address("198.51.100.20"), 61000);
+    const Endpoint fake_peer_b(boost::asio::ip::make_address("198.51.100.8"), 60000);
+    int relayed_sends = 0;
+
+    std::promise<Stun::Result> done;
+    context.network().post_task([&] {
+        Stun::BindingRequestOptions opts;
+        opts.username = "remoteU:localU";
+        opts.password = "remotePassword1234567890";
+        opts.use_fingerprint = true;
+        opts.sender = [&](const Endpoint& target, UdpPort::Buffer data, UdpPort::SendCallback on_send) {
+            BOOST_TEST(target == fake_peer_b);
+            ++relayed_sends;
+            context.network().post_task([&, data = std::move(data), on_send = std::move(on_send)]() mutable {
+                if (on_send) {
+                    on_send({}, data.size());
+                }
+                // 对端收到中继转发来的包，其看到的来源是 A 的中继地址。
+                auto reply_sender = [&](const Endpoint& to, UdpPort::Buffer reply_data, UdpPort::SendCallback) {
+                    BOOST_TEST(to == fake_relayed_a);
+                    // 模拟 TURN Data Indication 解封装后将对端地址与内层回包交回事务表。
+                    BOOST_TEST(client_tx.handle_packet({fake_peer_b, TaskQueue::now(), std::move(reply_data)}));
+                    return true;
+                };
+                BOOST_TEST(peer.handle_packet({fake_relayed_a, TaskQueue::now(), std::move(data)}, reply_sender));
+            });
+            return true;
+        };
+        BOOST_TEST(client.request_binding(fake_peer_b, opts, [&](Stun::Result res) {
+            done.set_value(std::move(res));
+        }).has_value());
+    });
+
+    const auto res = done.get_future().get();
+    BOOST_TEST(res.state == Status::Succeeded);
+    BOOST_TEST(res.server == fake_peer_b);
+    BOOST_TEST(res.mapped_address == fake_relayed_a);
+    BOOST_TEST_EQ(relayed_sends, 1);
+}
+
+void test_tampered_short_term_response_rejected()
+{
+    RtcContext context;
+    UdpPort client_port(context.network());
+    UdpPort fake_peer(context.network());
+    StunTransactionManager client_tx(client_port);
+    Stun client(client_tx, {TimeDelta::Millis(15), 2, 1});
+    int ignored_count = 0;
+
+    bind_loopback(client_port, [&](ErrorCode ec, Packet packet) {
+        BOOST_TEST(!ec);
+        if (!client_tx.handle_packet(packet)) {
+            ++ignored_count;
+        }
+    });
+    const auto peer_addr = bind_loopback(fake_peer, [&](ErrorCode ec, Packet packet) {
+        BOOST_TEST(!ec);
+        StunPacket req;
+        BOOST_TEST(req.parse(packet.data.data(), packet.data.size()));
+        StunPacket reply;
+        reply.type = StunMessageType::BindingSuccessResponse;
+        std::copy_n(req.GetTransactionId(), 12, reply.transaction_id);
+        reply.attributes.push_back(
+            StunPacket::encode_xor_address(AttributeType::XorMappedAddress, packet.remote).value());
+        // 使用错误密钥签名的成功响应应被丢弃，最终报 InvalidResponse。
+        const std::vector<uint8_t> wrong_key{'w', 'r', 'o', 'n', 'g'};
+        BOOST_TEST(reply.add_integrity(wrong_key));
+        BOOST_TEST(reply.add_fingerprint());
+        BOOST_TEST(fake_peer.send_to(packet.remote, reply.serialize()));
+    });
+
+    std::promise<Stun::Result> done;
+    context.network().post_task([&] {
+        Stun::BindingRequestOptions opts;
+        opts.username = "remoteU:localU";
+        opts.password = "realPassword123456789012";
+        opts.use_fingerprint = true;
+        BOOST_TEST(client.request_binding(peer_addr, opts, [&](Stun::Result res) {
+            done.set_value(std::move(res));
+        }).has_value());
+    });
+    const auto res = done.get_future().get();
+    BOOST_TEST(res.state == Status::InvalidResponse);
+    BOOST_TEST(ignored_count >= 1);
+}
+
 }  // 匿名命名空间
 
 int main()
@@ -310,5 +558,8 @@ int main()
     test_timeout_and_destroy();
     test_send_error();
     test_port_close();
+    test_short_term_ice_binding_and_errors();
+    test_custom_sender_relayed_binding();
+    test_tampered_short_term_response_rejected();
     return boost::report_errors();
 }

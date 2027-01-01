@@ -99,13 +99,8 @@ bool TurnAllocation::update_credentials(const StunPacket& challenge)
     return !key_.empty();
 }
 
-bool TurnAllocation::prepare(StunPacket& request, StunTransaction::ResponseValidator& validate) const
+bool TurnAllocation::sign_request(StunPacket& request, StunTransaction::ResponseValidator& validate) const
 {
-    if (operation == Operation::Allocate) {
-        request.attributes.push_back({AttributeType::RequestedTransport, 0, {17, 0, 0, 0}});
-    } else if (operation == Operation::Release) {
-        request.attributes.push_back({AttributeType::Lifetime, 0, {0, 0, 0, 0}});
-    }
     if (key_.empty()) {
         return true;
     }
@@ -124,10 +119,96 @@ bool TurnAllocation::prepare(StunPacket& request, StunTransaction::ResponseValid
     return true;
 }
 
+bool TurnAllocation::prepare(StunPacket& request, StunTransaction::ResponseValidator& validate) const
+{
+    if (operation == Operation::Allocate) {
+        request.attributes.push_back({AttributeType::RequestedTransport, 0, {17, 0, 0, 0}});
+    } else if (operation == Operation::Release) {
+        request.attributes.push_back(StunPacket::encode_uint32(AttributeType::Lifetime, 0));
+    }
+    return sign_request(request, validate);
+}
+
+bool TurnAllocation::prepare_permission(const std::vector<boost::asio::ip::address_v4>& peer_ips,
+                                        StunPacket& request,
+                                        StunTransaction::ResponseValidator& validate) const
+{
+    if (peer_ips.empty()) {
+        return false;
+    }
+    for (const auto& ip : peer_ips) {
+        auto attr = StunPacket::encode_xor_address(AttributeType::XorPeerAddress, {ip, 0});
+        if (!attr) {
+            return false;
+        }
+        request.attributes.push_back(std::move(*attr));
+    }
+    return sign_request(request, validate);
+}
+
+bool TurnAllocation::prepare_channel_bind(const UdpPort::Endpoint& peer, uint16_t channel,
+                                          StunPacket& request,
+                                          StunTransaction::ResponseValidator& validate) const
+{
+    auto ch_attr = StunPacket::encode_channel_number(channel);
+    auto peer_attr = StunPacket::encode_xor_address(AttributeType::XorPeerAddress, peer);
+    if (!ch_attr || !peer_attr) {
+        return false;
+    }
+    request.attributes.push_back(std::move(*ch_attr));
+    request.attributes.push_back(std::move(*peer_attr));
+    return sign_request(request, validate);
+}
+
+bool TurnAllocation::read_empty_success(const StunPacket& packet) const
+{
+    if (!username_.empty() && key_.empty()) {
+        return false;
+    }
+    for (const auto& attr : packet.attributes) {
+        if (static_cast<uint16_t>(attr.type) < 0x8000 &&
+            attr.type != AttributeType::MessageIntegrity &&
+            attr.type != AttributeType::MessageIntegritySha256) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::optional<uint16_t> TurnAllocation::allocate_channel_number(const UdpPort::Endpoint& peer, Timestamp now)
+{
+    auto existing = peer_channels.find(peer);
+    if (existing != peer_channels.end()) {
+        return existing->second;
+    }
+    for (auto it = channel_cooldowns.begin(); it != channel_cooldowns.end(); ) {
+        if (it->second <= now) {
+            it = channel_cooldowns.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    constexpr uint32_t kChannelCount =
+        static_cast<uint32_t>(StunPacket::kMaxChannelNumber - StunPacket::kMinChannelNumber) + 1u;
+    for (uint32_t i = 0; i < kChannelCount; ++i) {
+        const auto candidate = static_cast<uint16_t>(
+            StunPacket::kMinChannelNumber +
+            ((next_channel_ - StunPacket::kMinChannelNumber + i) % kChannelCount));
+        if (!channels.count(candidate) && !channel_cooldowns.count(candidate)) {
+            next_channel_ = static_cast<uint16_t>(
+                StunPacket::kMinChannelNumber +
+                ((candidate - StunPacket::kMinChannelNumber + 1u) % kChannelCount));
+            return candidate;
+        }
+    }
+    return std::nullopt;
+}
+
 bool TurnAllocation::read_success(const StunPacket& packet, Turn::Result& result) const
 {
     const auto* lifetime = packet.find_attribute(AttributeType::Lifetime);
-    if (!lifetime || lifetime->value.size() != 4 || (!username_.empty() && key_.empty())) {
+    const auto seconds = lifetime ? StunPacket::decode_uint32(*lifetime) : std::nullopt;
+    if (!seconds || (!username_.empty() && key_.empty())) {
         return false;
     }
     for (const auto& attr : packet.attributes) {
@@ -141,8 +222,7 @@ bool TurnAllocation::read_success(const StunPacket& packet, Turn::Result& result
         }
     }
 
-    const auto seconds = boost::endian::load_big_u32(lifetime->value.data());
-    if ((operation == Operation::Release) != (seconds == 0)) {
+    if ((operation == Operation::Release) != (*seconds == 0)) {
         return false;
     }
     if (operation == Operation::Allocate) {
@@ -161,7 +241,7 @@ bool TurnAllocation::read_success(const StunPacket& packet, Turn::Result& result
         result.relayed_address = current.relayed_address;
         result.mapped_address = current.mapped_address;
     }
-    result.lifetime_seconds = seconds;
-    result.expires_at = TaskQueue::now() + TimeDelta::Seconds(seconds);
+    result.lifetime_seconds = *seconds;
+    result.expires_at = TaskQueue::now() + TimeDelta::Seconds(*seconds);
     return true;
 }

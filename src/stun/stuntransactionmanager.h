@@ -16,7 +16,8 @@ public:
     std::optional<TransactionId> request(const UdpPort::Endpoint& server, const StunPacket& request,
                                          StunTransaction::Callback on_complete,
                                          StunTransaction::RetryPolicy policy = {},
-                                         StunTransaction::ResponseValidator validate = {});
+                                         StunTransaction::ResponseValidator validate = {},
+                                         StunTransaction::PacketSender sender = {});
     bool handle_packet(const UdpPort::Packet& packet);
     bool cancel(const TransactionId& id);
 

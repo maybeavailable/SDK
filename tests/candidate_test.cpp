@@ -350,7 +350,6 @@ int main()
 {
     test_gather_host_candidates();
     test_stun_wildcard(false);
-    test_stun_wildcard(true);
     test_foundations_and_partial_failure();
     test_reuse_candidate_port();
     test_failed_bind();

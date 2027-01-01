@@ -70,6 +70,8 @@ struct GatherConfig {
     // 本轮 ICE 凭据，由信令与对端交换
     std::string local_ufrag;
     std::string local_pwd;
+    uint8_t component_id = 1;            // 1 = RTP, 2 = 独立 RTCP
+    uint16_t local_preference_start = 65535; // 多网卡时错开起点以区分网络偏好并保证优先级唯一
     std::vector<StunServerConfig> stun_servers;
     std::vector<TurnServerConfig> turn_servers;
 };
@@ -83,7 +85,15 @@ public:
         std::optional<StunErrorCode> stun_error;
     };
 
+    struct GatheredCandidate {
+        Candidate candidate;
+        UdpPort::Endpoint endpoint;                   // 候选自身传输地址
+        UdpPort::Endpoint base;                       // 基址（host 为自身，srflx 为本地 host，relay 为自身）
+        std::optional<UdpPort::Endpoint> turn_server; // 仅 Relay 候选有效
+    };
+
     using CandidateCallback = std::function<void(const Candidate&)>;
+    using GatheredCallback = std::function<void(const GatheredCandidate&)>;
     using ErrorCallback = std::function<void(const Error&)>;
     // 本轮全部收集任务成功、失败或超时后调用一次
     using CompleteCallback = std::function<void()>;
@@ -98,6 +108,13 @@ public:
     // 单台服务器失败时通过可选的 on_error 通知，其余任务继续。在回调中销毁收集器会取消后续回调。
     bool GatherCandidates(GatherConfig config, CandidateCallback on_candidate,
                           CompleteCallback on_complete, ErrorCallback on_error = {});
+    bool GatherCandidatesWithMeta(GatherConfig config, GatheredCallback on_gathered,
+                                  CompleteCallback on_complete, ErrorCallback on_error = {});
+
+    // 计算单条候选优先级与分组值（供 ICE 发现 prflx 与配对复用）。
+    static uint32_t ComputePriority(IceCandidateType type, uint16_t local_preference, uint8_t component);
+    static std::string ComputeFoundation(IceCandidateType type, const boost::asio::ip::address& base,
+                                         const boost::asio::ip::address& server = {});
 
 private:
     struct State;
